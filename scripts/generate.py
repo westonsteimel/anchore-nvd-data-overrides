@@ -3,10 +3,7 @@ import os
 import uuid
 
 from copy import deepcopy
-from glob import glob
-
-from cpe.comp.cpecomp2_3_fs import CPEComponent2_3_FS
-from cpe import CPE
+from glob import iglob
 
 
 namespace = uuid.uuid5(
@@ -21,8 +18,8 @@ class MatchCriteriaIdGenerator:
     def _load_known_nvd_id_lookups(self):
         self._nvd_known_id_lookup: dict[str, str] = {}
 
-        for nvd_file in glob(
-            "national-vulnerability-database/data/**/CVE-*.json", recursive=True
+        for nvd_file in iglob(
+            ".tmp/national-vulnerability-database/data/**/CVE-*.json", recursive=True
         ):
             with open(nvd_file) as f:
                 data = json.load(f)
@@ -72,201 +69,175 @@ platform_to_cpe_lookup = {
     "debian": "cpe:2.3:o:debian:debian_linux:-:*:*:*:*:*:*:*",
 }
 
+def make_comparable(cpe_config: dict) -> dict:
+    if not cpe_config:
+        return cpe_config
+
+    for c in cpe_config:
+        for n in c["nodes"]:
+            for m in n["cpeMatch"]:
+                if "fix" in m:
+                    del m["fix"]
+                if "matchCriteriaId" in m:
+                    del m["matchCriteriaId"]
+            if len(n["cpeMatch"]) > 1:
+                n["cpeMatch"] = sorted(n["cpeMatch"], key=lambda k: json.dumps(k, sort_keys=True))
+        if len(c["nodes"]) > 1:
+            c["nodes"] = sorted(c["nodes"], key=lambda n: json.dumps(n, sort_keys=True))
+    if len(cpe_config) > 1:
+        cpe_config = sorted(cpe_config, key=lambda c: json.dumps(c, sort_keys=True))
+
+    return cpe_config
+
+def cpe_configs_are_equivalent(upstream: dict, override: dict) -> bool:
+    u = make_comparable(deepcopy(upstream))
+    o = make_comparable(deepcopy(override))
+    return o == u
 
 def generate():
     generator = MatchCriteriaIdGenerator()
 
-    for anchore_enriched in glob("cve-data-enrichment/data/anchore/**/CVE-*.json"):
+    for anchore_enriched in iglob(".tmp/cve5-enriched/data/**/CVE-*.json", recursive=True):
         with open(anchore_enriched) as f:
             enriched = json.load(f)
 
-        additional_medatata = enriched["additionalMetadata"]
-        cve_id = additional_medatata["cveId"]
+        cve_metadata = enriched.get("cveMetadata")
+        if not cve_metadata:
+            continue
+
+        cve_id = cve_metadata.get("cveId")
+        if not cve_id:
+            continue
+
+        containers = enriched.get("containers")
+        if not containers:
+            continue
+
         year = cve_id.split("-")[1]
+        current_nvd_path = os.path.join(".tmp/national-vulnerability-database/data/", year, f"{cve_id}.json")
+        current_nvd_record = None
+        current_nvd_cpe_config = None
+        current_nvd_references: set[str] = set()
+        if os.path.exists(current_nvd_path):
+            with open(current_nvd_path) as f:
+                current_nvd_record = json.load(f)
+                cve_section = current_nvd_record.get("cve")
+                if cve_section:
+                    current_nvd_cpe_config = cve_section.get("configurations")
+                    for ref in cve_section.get("references", []):
+                        current_nvd_references.add(ref["url"])
 
-        override = {
-            "_annotation": {
-                "cve_id": additional_medatata["cveId"],
-                "reason": additional_medatata["reason"],
-                "generated_from": f"https://raw.githubusercontent.com/anchore/cve-data-enrichment/main/data/anchore/{year}/{cve_id}.json",
-            },
-            "cve": {},
-        }
+        for adp in containers.get("adp", []):
+            provider_metadata = adp.get("providerMetadata")
 
-        description = additional_medatata.get("description")
-        if description:
-            override["_annotation"]["description"] = description
+            if not provider_metadata:
+                continue
 
-        cna = additional_medatata.get("cna")
-        if cna:
-            override["_annotation"]["cna"] = cna
+            if provider_metadata.get("shortName") != "anchoreadp":
+                continue
 
-        references = additional_medatata.get("references")
-        if references:
-            override["_annotation"]["references"] = references
+            override = {
+                "_annotation": {
+                    "cve_id": cve_id,
+                },
+                "cve": {},
+            }
 
-        published = additional_medatata.get("upstream", {}).get("datePublished")
-        if published:
-            override["_annotation"]["published"] = published
+            descriptions = adp.get("descriptions")
+            if descriptions:
+                for desc in descriptions:
+                    if desc.get("lang") == "en":
+                        override["_annotation"]["description"] = desc.get("value")
 
-        modified = additional_medatata.get("upstream", {}).get("dateUpdated")
-        if modified:
-            override["_annotation"]["modified"] = modified
+            assigner = cve_metadata.get("assignerShortName")
+            if assigner:
+                override["_annotation"]["cna"] = assigner.lower()
 
-        rejection = additional_medatata.get("rejection")
-        ignore = additional_medatata.get("ignore")
-
-        if rejection:
-            override["_annotation"]["reason"] = "Emptying previously overridden CVE record because the CVE has been rejected."
-        elif ignore:
-            # For now it is necessary to put some sort of CPE config in so that the override will take 
-            # precendence over NVD
-            override["cve"]["configurations"] = [
-                {
-                    "nodes": [
-                        {
-                            "cpeMatch": [
-                                {
-                                    "criteria": "cpe:2.3:a:null:null:*:*:*:*:*:*:*:*",
-                                    "matchCriteriaId": "D946F4FD-8E0C-537B-ACD4-D734367DE712",
-                                    "vulnerable": False,
-                                }
-                            ], 
-                            "negate": False, 
-                            "operator": "OR"
-                        }
-                    ],
-                }
-            ]
-        else:
-            affected = enriched["adp"]["affected"]
-
-            if affected:
-                override["cve"]["configurations"] = []
-                encountered_configs = set()
-
-                for affected in affected:
-                    cpes = affected.get("cpes")
-                    if not cpes:
-                        continue
-
-                    versions = affected.get("versions")
-                    if not versions:
-                        continue
-
-                    configuration = {"nodes": []}
-
-                    for cpe in cpes:
-                        node = {"cpeMatch": [], "negate": False, "operator": "OR"}
-
-                        for version in versions:
-                            version_type = version.get("versionType")
-                            if version_type in ["date", "git"]:
-                                continue
-
-                            cpe_match = {
-                                "criteria": cpe,
-                                "vulnerable": version["status"] == "affected",
-                            }
-
-                            less_than = version.get("lessThan")
-                            less_than_or_equal = version.get("lessThanOrEqual")
-                            v = version["version"].strip().replace("(", "\\(").replace(")", "\\)").replace("+", "\\+").replace("#", "\\#")
-
-                            if not less_than and not less_than_or_equal:
-                                # This is a single affected version so set the version component in the CPE
-                                c = CPE(cpe)
-
-                                if c.is_application():
-                                    c.get("app")[0]["version"] = CPEComponent2_3_FS(
-                                        v, "version"
-                                    )
-                                    cpe_match["criteria"] = c.as_fs()
-                                elif c.is_operating_system():
-                                    c.get("os")[0]["version"] = CPEComponent2_3_FS(
-                                        v, "version"
-                                    )
-                                    cpe_match["criteria"] = c.as_fs()
-                                elif c.is_hardware():
-                                    c.get("hw")[0]["version"] = CPEComponent2_3_FS(
-                                        v, "version"
-                                    )
-                                    cpe_match["criteria"] = c.as_fs()
-                            elif v != "0":
-                                cpe_match["versionStartIncluding"] = v
-
-                            if less_than and less_than.strip() != "*":
-                                cpe_match["versionEndExcluding"] = less_than.strip()
-                            elif less_than_or_equal and less_than_or_equal.strip() != "*":
-                                cpe_match["versionEndIncluding"] = (
-                                    less_than_or_equal.strip()
-                                )
-
-                            cpe_match["matchCriteriaId"] = generator.generate(cpe_match)
-                            node["cpeMatch"].append(cpe_match)
-
-                        if node["cpeMatch"]:
-                            configuration["nodes"].append(node)
-
-                    # Handle creating platform cpe config for specific cases.  This won't handle multi-node configs,
-                    # but that isn't necessary for the current dataset and we can always expand it later if needed.
-                    platforms = affected.get("platforms", [])
-                    if platforms:
-                        platform_matches = []
-                        for platform in platforms:
-                            platform = platform.lower()
-                            platform_cpe = platform_to_cpe_lookup.get(platform)
-                            if not platform_cpe:
-                                continue
-                            
-                            platform_cpe_match_criteria = {
-                                "vulnerable": False,
-                                "criteria": platform_cpe,
-                            }
-                            platform_cpe_match_criteria["matchCriteriaId"] = generator.generate(platform_cpe_match_criteria)
-                            platform_matches.append(platform_cpe_match_criteria)
-                        
-                        if platform_matches:
-                            configuration["operator"] = "AND"
-                            configuration["nodes"].append(
-                                {
-                                    "cpeMatch": platform_matches,
-                                    "negate": False,
-                                    "operator": "OR",
-                                }
-                            )
-
-                    if len(configuration["nodes"]) > 0:
-                        config_dump = json.dumps(configuration)
-                        if config_dump not in encountered_configs:
-                            override["cve"]["configurations"].append(configuration)
-                            encountered_configs.add(config_dump)
-
-            references = enriched["adp"].get("references")
+            references = adp.get("references")
             if references:
-                refs = []
-
+                override["_annotation"]["references"] = []
                 for r in references:
-                    refs.append({
-                        "url": r["url"],
-                        "source": "anchoreadp",
-                    })
+                    ref_url = r["url"]
+                    override["_annotation"]["references"].append(ref_url)
 
-                if refs:
-                    override["cve"]["references"] = sorted(refs, key = lambda k: k["url"])
+            published = cve_metadata.get("datePublished")
+            if published:
+                override["_annotation"]["published"] = published
 
-            if len(override["cve"]["configurations"]) == 0:
-                del override["cve"]["configurations"]
-                if not references:
-                    continue
+            modified = provider_metadata.get("dateUpdated")
+            if modified:
+                override["_annotation"]["modified"] = modified
 
-        override_path = f"data/{year}"
+            state = cve_metadata.get("state")
+            anchore_metadata = adp.get("x_anchore")
+            suppressed = False
+            if anchore_metadata:
+                suppression = anchore_metadata.get("suppression")
+                if suppression:
+                    suppressed = suppression.get("enabled", False)
 
-        if not os.path.exists(override_path):
-            os.makedirs(override_path)
 
-        with open(os.path.join(override_path, f"{cve_id}.json"), "w") as f:
-            json.dump(override, f, ensure_ascii=False, sort_keys=True, indent=2)
+            if state and state.upper() == "REJECTED":
+                override["_annotation"]["reason"] = "Emptying previously overridden CVE record because the CVE has been rejected."
+            elif suppressed:
+                # For now it is necessary to put some sort of CPE config in so that the override will take 
+                # precendence over NVD
+                override["cve"]["configurations"] = [
+                    {
+                        "nodes": [
+                            {
+                                "cpeMatch": [
+                                    {
+                                        "criteria": "cpe:2.3:a:null:null:*:*:*:*:*:*:*:*",
+                                        "matchCriteriaId": "D946F4FD-8E0C-537B-ACD4-D734367DE712",
+                                        "vulnerable": False,
+                                    }
+                                ], 
+                                "negate": False, 
+                                "operator": "OR"
+                            }
+                        ],
+                    }
+                ]
+            else:
+                cpe_applicability = adp.get("cpeApplicability")
+                if not cpe_applicability:
+                    break
+                override["cve"]["configurations"] = deepcopy(cpe_applicability)
+
+                for config in override["cve"]["configurations"]:
+                    for node in config.get("nodes", []):
+                        for cpe_match in node.get("cpeMatch", []):
+                            cpe_match["matchCriteriaId"] = generator.generate(cpe_match)
+
+                references = adp.get("references")
+                if references:
+                    refs = []
+
+                    for r in references:
+                        ref_url = r["url"]
+                        if ref_url not in current_nvd_references:
+                            refs.append({
+                                "url": ref_url,
+                                "source": "anchoreadp",
+                            })
+
+                    if refs:
+                        override["cve"]["references"] = sorted(refs, key = lambda k: k["url"])
+
+                if len(override["cve"]["configurations"]) == 0 or (current_nvd_cpe_config and cpe_configs_are_equivalent(current_nvd_cpe_config, override["cve"]["configurations"])):
+                    if not override["cve"].get("references"):
+                        del override["cve"]["configurations"]
+                        print(f"No differences from upstream NVD CPE configuration for {cve_id}.  Skipping...")
+                        break
+
+            override_path = f"data/{year}"
+
+            if not os.path.exists(override_path):
+                os.makedirs(override_path)
+
+            with open(os.path.join(override_path, f"{cve_id}.json"), "w") as f:
+                json.dump(override, f, ensure_ascii=False, sort_keys=True, indent=2)
 
 
 if __name__ == "__main__":

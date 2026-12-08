@@ -26,7 +26,7 @@ jobs:
       - name: Install OS dependencies
         run: apk add --no-cache bash git openssh
       - name: Install python dependencies
-        run: pip install check-jsonschema cpe
+        run: pip install check-jsonschema
       - name: Configure git
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - name: Checkout
